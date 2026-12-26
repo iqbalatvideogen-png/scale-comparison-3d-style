@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Scale Comparison 3D - sample scene</title>
+<!--
+  Sample: "How tall is 400 metres?" (16 s). Dark studio floor, one row of reference objects.
+  0-1.5 s   person (the anchor) + title
+  1.5-5 s   1,000 one-metre cubes assemble beside the person (instanced)
+  5-13 s    logarithmic pull-back: house, 10-storey block, 100-storey tower enter in turn
+  13-16 s   hold on the full row, summary line
+  Heights are rule-of-thumb values (see LINEUP) and are labelled with "about".
+  Every frame is a pure function of t. Edit LINEUP and CAM to make your own comparison.
+-->
+<style>
+  html, body { margin: 0; height: 100%; background: #000; }
+  #stage { display: block; width: 100vw; height: 100vh; object-fit: contain; }
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}</script>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<script type="module">
+import * as THREE from "three";
+
+const Q = new URLSearchParams(location.search);
+const PORTRAIT = Q.get("aspect") === "9:16";
+const W = PORTRAIT ? 1080 : 1920, H = PORTRAIT ? 1920 : 1080;
+const DURATION = 16, FPS = 30;
+// Picture safe area. y1 stops above the burned-in caption band (16:9 y > 900, 9:16 y > 1480): keep labels, counters
+// and the scale bar out of it. If the film has no captions, y1 may go to 988 (16:9) / 1700 (9:16).
+const SAFE = PORTRAIT ? { x0: 72, x1: 1008, y0: 140, y1: 1480 } : { x0: 96, x1: 1824, y0: 72, y1: 900 };
+const stage = document.getElementById("stage");
+stage.width = W; stage.height = H;
+const ctx = stage.getContext("2d");
+
+function mulberry32(a) { return function () { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const lerp = (a, b, k) => a + (b - a) * k;
+const smooth = k => { k = clamp(k); return k * k * (3 - 2 * k); };
+const easeInOutCubic = k => { k = clamp(k); return k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2; };
+const easeOutBack = k => { k = clamp(k); const c1 = 1.4, c3 = c1 + 1; return 1 + c3 * Math.pow(k - 1, 3) + c1 * Math.pow(k - 1, 2); };
+
+const PAL = { bg0: "#0B0D10", bg1: "#1A1E24", type: "#F4F6F8", dim: "#8D96A3", accent: "#F2C14E", cube: "#4FA3FF" };
+
+// ---------- three ----------
+const glCanvas = document.createElement("canvas"); glCanvas.width = W; glCanvas.height = H;
+const renderer = new THREE.WebGLRenderer({ canvas: glCanvas, antialias: true, preserveDrawingBuffer: true, alpha: true });
+renderer.setPixelRatio(1); renderer.setSize(W, H, false); renderer.setClearColor(0x000000, 0);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+const scene = new THREE.Scene();
+const FOV = PORTRAIT ? 62 : 38;
+const camera = new THREE.PerspectiveCamera(FOV, W / H, 0.05, 5000);
+
+scene.add(new THREE.HemisphereLight(0xdfe8ff, 0x20242b, 1.1));
+const key = new THREE.DirectionalLight(0xfff1dc, 2.2); key.position.set(-0.6, 1.0, 0.8); scene.add(key);
+const rim = new THREE.DirectionalLight(0x9cc4ff, 0.9); rim.position.set(0.7, 0.5, -1.0); scene.add(rim);
+
+// Floor with decade grid: spacing follows camera distance so lines never shimmer or vanish.
+const floorMat = new THREE.ShaderMaterial({
+  uniforms: { uSpacing: { value: 1 }, uFade: { value: 0 }, uDist: { value: 10 }, uCenter: { value: new THREE.Vector3() } },
+  transparent: true,
+  vertexShader: `varying vec3 vW; void main(){ vec4 w = modelMatrix*vec4(position,1.0); vW = w.xyz; gl_Position = projectionMatrix*viewMatrix*w; }`,
+  fragmentShader: `varying vec3 vW; uniform float uSpacing; uniform float uFade; uniform float uDist; uniform vec3 uCenter;
+    float grid(vec2 p, float s){ vec2 g = abs(fract(p/s - 0.5) - 0.5) / fwidth(p/s); return 1.0 - min(min(g.x, g.y), 1.0); }
+    void main(){
+      float a = grid(vW.xz, uSpacing) * (1.0 - uFade) * 0.55 + grid(vW.xz, uSpacing*10.0) * (0.55 + 0.45*uFade);
+      float r = length(vW.xz - uCenter.xz) / (uDist * 2.6);
+      float fall = 1.0 - smoothstep(0.35, 1.0, r);
+      vec3 base = vec3(0.075, 0.085, 0.10);
+      vec3 col = mix(base, vec3(0.30, 0.34, 0.40), a);
+      gl_FragColor = vec4(col, fall * 0.98);
+    }`
+});
+const floor = new THREE.Mesh(new THREE.PlaneGeometry(20000, 20000), floorMat);
+floor.rotation.x = -Math.PI / 2; scene.add(floor);
+
+function contactShadow(w, d, x) {
+  const c = document.createElement("canvas"); c.width = c.height = 128;
+  const g = c.getContext("2d"), gr = g.createRadialGradient(64, 64, 8, 64, 64, 64);
+  gr.addColorStop(0, "rgba(0,0,0,0.75)"); gr.addColorStop(1, "rgba(0,0,0,0)");
+  g.fillStyle = gr; g.fillRect(0, 0, 128, 128);
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(w * 1.6, d * 1.6), new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(c), transparent: true, depthWrite: false }));
+  m.rotation.x = -Math.PI / 2; m.position.set(x, 0.01, 0); scene.add(m);
+}
+const std = (hex, o = {}) => new THREE.MeshStandardMaterial({ color: hex, roughness: 0.6, metalness: 0.0, ...o });
+
+// LINEUP: x = centre position (m), h = height (m), w = footprint width (m). Values are rule-of-thumb.
+const LINEUP = [
+  { id: "person", x: 0, h: 1.7, w: 0.5, name: "A person", value: "about 1.7 m" },
+  { id: "cubes", x: 9, h: 10, w: 10, name: "1,000 cubes of 1 m³", value: "10 m tall" },
+  { id: "house", x: 26, h: 9, w: 10, name: "Two-storey house", value: "about 9 m" },
+  { id: "block", x: 52, h: 30, w: 22, name: "10-storey block", value: "about 30 m" },
+  { id: "tower", x: 120, h: 400, w: 52, name: "100-storey tower", value: "about 400 m" },
+];
+const BY = Object.fromEntries(LINEUP.map(o => [o.id, o]));
+
+// Person: simple capsule body + head (an anchor, not a character).
+{
+  const g = new THREE.Group(), m = std(0xF2C14E, { roughness: 0.45 });
+  const body = new THREE.Mesh(new THREE.CapsuleGeometry(0.2, 0.95, 8, 16), m); body.position.y = 0.675; g.add(body); // 0 .. 1.35 m
+  const head = new THREE.Mesh(new THREE.SphereGeometry(0.15, 24, 16), m); head.position.y = 1.55; g.add(head);        // top 1.70 m
+  g.position.x = BY.person.x; scene.add(g); contactShadow(0.6, 0.6, 0);
+}
+// Cubes: 10 x 10 x 10 instanced, layer by layer.
+const CUBE_N = 1000;
+const cubes = new THREE.InstancedMesh(new THREE.BoxGeometry(0.92, 0.92, 0.92), std(0x4FA3FF, { roughness: 0.35, metalness: 0.1 }), CUBE_N);
+scene.add(cubes); contactShadow(11, 11, BY.cubes.x);
+const tmpM = new THREE.Matrix4(), tmpQ = new THREE.Quaternion(), tmpS = new THREE.Vector3(), tmpP = new THREE.Vector3();
+function poseCubes(t) {
+  let i = 0;
+  for (let y = 0; y < 10; y++) {
+    const t0 = 1.6 + y * 0.30;
+    for (let z = 0; z < 10; z++) for (let x = 0; x < 10; x++) {
+      const k = clamp((t - t0 - (x + z) * 0.008) / 0.45);
+      const s = k <= 0 ? 0.0001 : 1;
+      const drop = (1 - easeOutBack(k)) * 3.0;
+      tmpP.set(BY.cubes.x - 4.5 + x, 0.5 + y + drop, -4.5 + z);
+      tmpS.set(s, s, s);
+      tmpM.compose(tmpP, tmpQ, tmpS); cubes.setMatrixAt(i++, tmpM);
+    }
+  }
+  cubes.instanceMatrix.needsUpdate = true;
+}
+// House: box + gable roof.
+{
+  const g = new THREE.Group();
+  const walls = new THREE.Mesh(new THREE.BoxGeometry(10, 5.6, 8), std(0xD9D4CB)); walls.position.y = 2.8; g.add(walls);
+  const roofShape = new THREE.Shape(); roofShape.moveTo(-5.4, 0); roofShape.lineTo(0, 3.4); roofShape.lineTo(5.4, 0); roofShape.lineTo(-5.4, 0);
+  const roof = new THREE.Mesh(new THREE.ExtrudeGeometry(roofShape, { depth: 8.6, bevelEnabled: false }), std(0xB5543C));
+  roof.position.set(0, 5.6, -4.3); g.add(roof);
+  for (let i = 0; i < 4; i++) { const win = new THREE.Mesh(new THREE.PlaneGeometry(1.4, 1.4), std(0x2B3440, { emissive: 0x3a4a5e, emissiveIntensity: 0.4 })); win.position.set(-3.3 + (i % 2) * 6.6, i < 2 ? 1.8 : 4.2, 4.01); g.add(win); }
+  g.position.x = BY.house.x; scene.add(g); contactShadow(11, 9, BY.house.x);
+}
+// Block and tower: boxes with emissive floor bands (a window texture drawn once).
+function bandTexture(floors, cols, seed) {
+  const c = document.createElement("canvas"); c.width = 256; c.height = Math.min(4096, floors * 12);
+  const g = c.getContext("2d"), r = mulberry32(seed), fh = c.height / floors;
+  g.fillStyle = "#1c232c"; g.fillRect(0, 0, c.width, c.height);
+  for (let f = 0; f < floors; f++) for (let k = 0; k < cols; k++) {
+    const lit = r() < 0.55; g.fillStyle = lit ? `rgba(255,${200 + Math.floor(r() * 40)},150,${0.35 + r() * 0.4})` : "rgba(120,150,190,0.18)";
+    g.fillRect(k * (256 / cols) + 2, f * fh + fh * 0.25, 256 / cols - 4, fh * 0.5);
+  }
+  const tx = new THREE.CanvasTexture(c); tx.colorSpace = THREE.SRGBColorSpace; return tx;
+}
+function building(o, floors, cols, seed, color) {
+  const tex = bandTexture(floors, cols, seed);
+  const m = new THREE.MeshStandardMaterial({ color, roughness: 0.4, metalness: 0.3, emissive: 0xffffff, emissiveMap: tex, emissiveIntensity: 0.55, map: tex });
+  const b = new THREE.Mesh(new THREE.BoxGeometry(o.w, o.h, o.w * 0.8), m); b.position.set(o.x, o.h / 2, 0); scene.add(b);
+  contactShadow(o.w * 1.1, o.w, o.x);
+}
+building(BY.block, 10, 8, 5, 0xAEB8C4);
+building(BY.tower, 100, 12, 9, 0xC8D3DE);
+
+// ---------- camera: logarithmic distance easing ----------
+// Distance is interpolated in log space, so each x10 of scale takes the same screen time.
+const CAM = {
+  keys: PORTRAIT
+    ? [ { t: 0, d: 5.5, x: 0.6, y: 1.0 }, { t: 1.6, d: 5.5, x: 0.6, y: 1.0 }, { t: 5.0, d: 34, x: 6.5, y: 5.0 }, { t: 8.0, d: 95, x: 26, y: 14 }, { t: 13, d: 980, x: 80, y: 205 }, { t: 16, d: 1060, x: 82, y: 212 } ]
+    : [ { t: 0, d: 4.2, x: 0.5, y: 1.0 }, { t: 1.6, d: 4.4, x: 0.6, y: 1.0 }, { t: 5.0, d: 30, x: 6.0, y: 4.5 }, { t: 8.0, d: 85, x: 28, y: 12 }, { t: 10.5, d: 230, x: 48, y: 45 }, { t: 13, d: 800, x: 62, y: 205 }, { t: 16, d: 870, x: 64, y: 215 } ],
+  dir: new THREE.Vector3(-0.30, 0.20, 1).normalize(),
+};
+function camAt(t) {
+  const K = CAM.keys; let i = 0; while (i < K.length - 2 && t > K[i + 1].t) i++;
+  const a = K[i], b = K[i + 1], k = easeInOutCubic((t - a.t) / (b.t - a.t));
+  return { d: Math.exp(lerp(Math.log(a.d), Math.log(b.d), k)), x: lerp(a.x, b.x, k), y: lerp(a.y, b.y, k) };
+}
+function poseCamera(t) {
+  const c = camAt(t), tgt = new THREE.Vector3(c.x, c.y, 0);
+  camera.position.copy(tgt).addScaledVector(CAM.dir, c.d);
+  camera.near = Math.max(0.05, c.d * 0.02); camera.far = c.d * 30; camera.updateProjectionMatrix();
+  camera.lookAt(tgt); camera.updateMatrixWorld();
+  const lg = Math.log10(c.d / 4);
+  const dec = Math.floor(lg);
+  floorMat.uniforms.uSpacing.value = Math.pow(10, Math.max(0, dec));
+  floorMat.uniforms.uFade.value = lg < 0 ? 0 : smooth((lg - dec - 0.5) / 0.5);
+  floorMat.uniforms.uDist.value = c.d; floorMat.uniforms.uCenter.value.copy(tgt);
+  return c;
+}
+
+// ---------- 2D overlay ----------
+let textBoxes = [];
+const FONT = '"Inter", "Helvetica Neue", Arial, sans-serif';
+function text(str, x, y, { size = 36, weight = 600, color = PAL.type, align = "left", alpha = 1 } = {}) {
+  if (alpha <= 0.01) return 0;
+  ctx.save(); ctx.globalAlpha = alpha; ctx.fillStyle = color; ctx.font = `${weight} ${size}px ${FONT}`;
+  const w = ctx.measureText(str).width, x0 = align === "center" ? x - w / 2 : align === "right" ? x - w : x;
+  ctx.shadowColor = "rgba(0,0,0,0.7)"; ctx.shadowBlur = 8; ctx.fillText(str, x0, y); ctx.restore();
+  textBoxes.push({ text: str, x: x0, y: y - size * 0.8, w, h: size }); return w;
+}
+function project(v) { const p = v.clone().project(camera); return { x: (p.x * 0.5 + 0.5) * W, y: (-p.y * 0.5 + 0.5) * H, z: p.z }; }
+
+function labels(t, c) {
+  // Largest projected object first; a label that would overlap an earlier one is skipped.
+  const placed = [];
+  const items = LINEUP.map(o => {
+    const top = project(new THREE.Vector3(o.x, o.h, 0)), base = project(new THREE.Vector3(o.x, 0, 0));
+    return { o, top, hpx: base.y - top.y };
+  }).sort((a, b) => b.hpx - a.hpx);
+  for (const { o, top, hpx } of items) {
+    let a = smooth((hpx - 70) / 60);
+    if (o.id === "cubes") a *= smooth((t - 4.2) / 0.5);
+    if (top.x < SAFE.x0 - 40 || top.x > SAFE.x1 + 40) a = 0;
+    a *= smooth((top.y - SAFE.y0 - 60) / 60); // only label an object whose top is in frame
+    if (a <= 0.01) continue;
+    const lx = top.x, ly = Math.max(SAFE.y0 + 90, top.y - 34);
+    const al = lx > W * 0.78 ? "right" : lx < W * 0.22 ? "left" : "center";
+    ctx.save(); ctx.font = `600 32px ${FONT}`; const bw = Math.max(ctx.measureText(o.name).width, 160); ctx.restore();
+    const bx = al === "center" ? lx - bw / 2 : al === "right" ? lx - bw : lx;
+    const box = { x: bx - 12, y: ly - 70, w: bw + 24, h: 84 };
+    if (placed.some(p => box.x < p.x + p.w && p.x < box.x + box.w && box.y < p.y + p.h && p.y < box.y + box.h)) continue;
+    placed.push(box);
+    ctx.save(); ctx.globalAlpha = a; ctx.strokeStyle = "rgba(244,246,248,0.7)"; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(lx, top.y - 6); ctx.lineTo(lx, ly + 10); ctx.stroke(); ctx.restore();
+    text(o.name, lx, ly - 34, { size: PORTRAIT ? 34 : 32, weight: 600, align: al, alpha: a });
+    text(o.value, lx, ly, { size: PORTRAIT ? 30 : 28, weight: 500, color: PAL.accent, align: al, alpha: a });
+  }
+  // Person marker survives when the person is tiny: the viewer must never lose the anchor.
+  const pb = project(new THREE.Vector3(0, 1.7, 0)), pz = project(new THREE.Vector3(0, 0, 0));
+  const tiny = 1 - smooth(((pz.y - pb.y) - 40) / 60);
+  if (tiny > 0.01 && t > 5) {
+    ctx.save(); ctx.globalAlpha = tiny; ctx.fillStyle = PAL.accent;
+    const mx = pb.x, my = pb.y - 18;
+    ctx.beginPath(); ctx.moveTo(mx, my); ctx.lineTo(mx - 11, my - 18); ctx.lineTo(mx + 11, my - 18); ctx.fill(); ctx.restore();
+    text("you", mx, my - 28, { size: 26, weight: 700, color: PAL.accent, align: "center", alpha: tiny });
+  }
+}
+
+function scaleBar(c) {
+  // Pixels per metre at the target plane; choose a 1-2-5 bar length that is 160-400 px.
+  const ppm = H / (2 * c.d * Math.tan(THREE.MathUtils.degToRad(FOV) / 2));
+  const steps = [];
+  for (let e = -1; e <= 4; e++) for (const m of [1, 2, 5]) steps.push(m * Math.pow(10, e));
+  let L = steps[0]; for (const s of steps) if (s * ppm <= (PORTRAIT ? 380 : 330)) L = s;
+  const px = L * ppm, x = SAFE.x1 - 10, y1 = SAFE.y1 - 20, y0 = y1 - px;
+  ctx.save(); ctx.strokeStyle = PAL.type; ctx.lineWidth = 3; ctx.globalAlpha = 0.9;
+  ctx.beginPath(); ctx.moveTo(x, y0); ctx.lineTo(x, y1); ctx.moveTo(x - 12, y0); ctx.lineTo(x + 2, y0); ctx.moveTo(x - 12, y1); ctx.lineTo(x + 2, y1); ctx.stroke(); ctx.restore();
+  const lab = L >= 1000 ? `${L / 1000} km` : L < 1 ? `${L * 100} cm` : `${L} m`;
+  text(lab, x - 22, y0 + px / 2 + 10, { size: 28, weight: 700, align: "right" });
+  text("scale at subject", x - 22, y0 + px / 2 + 40, { size: 20, weight: 500, color: PAL.dim, align: "right" });
+}
+
+function overlays(t, c) {
+  textBoxes = [];
+  const fade = (a, b, f = 0.5) => smooth((t - a) / f) * (1 - smooth((t - b + f) / f));
+  labels(t, c);
+  scaleBar(c);
+  const S = SAFE;
+  text("How tall is 400 metres?", S.x0, S.y0 + 56, { size: PORTRAIT ? 60 : 64, weight: 800, alpha: fade(0.2, 5.2) });
+  text("Start with something you know.", S.x0, S.y0 + 110, { size: PORTRAIT ? 34 : 34, weight: 500, color: PAL.dim, alpha: fade(0.5, 5.2) });
+  // cube counter
+  const n = Math.round(clamp((t - 1.6) / 3.2) * 1000);
+  text(`${n.toLocaleString("en-US")} m³`, S.x0, S.y1 - (PORTRAIT ? 90 : 10), { size: PORTRAIT ? 72 : 80, weight: 800, color: PAL.cube, alpha: fade(1.6, 7.0) });
+  // distance readout (honest unit: camera distance)
+  text(`camera ${Math.round(c.d).toLocaleString("en-US")} m away`, S.x0, S.y1 - (PORTRAIT ? 20 : 100), { size: 24, weight: 500, color: PAL.dim, alpha: fade(5.4, 16.5) });
+  text("235 people, head to foot.", PORTRAIT ? W / 2 : S.x0, PORTRAIT ? S.y0 + 70 : S.y0 + 56, { size: PORTRAIT ? 56 : 60, weight: 800, align: PORTRAIT ? "center" : "left", alpha: fade(13.0, 16.5) });
+  text("400 m ÷ 1.7 m ≈ 235", PORTRAIT ? W / 2 : S.x0, PORTRAIT ? S.y0 + 120 : S.y0 + 106, { size: 32, weight: 500, color: PAL.accent, align: PORTRAIT ? "center" : "left", alpha: fade(13.3, 16.5) });
+  const fin = 1 - smooth(t / 0.4);
+  if (fin > 0) { ctx.fillStyle = `rgba(0,0,0,${fin})`; ctx.fillRect(0, 0, W, H); }
+}
+
+function background() {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, PAL.bg0); g.addColorStop(0.55, PAL.bg1); g.addColorStop(1, PAL.bg0);
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+}
+
+function renderAt(t) {
+  t = clamp(t, 0, DURATION - 1e-4);
+  const c = poseCamera(t);
+  poseCubes(t);
+  renderer.render(scene, camera);
+  ctx.globalCompositeOperation = "source-over"; ctx.globalAlpha = 1;
+  background();
+  ctx.drawImage(glCanvas, 0, 0);
+  overlays(t, c);
+}
+
+window.__scene = {
+  duration: DURATION, fps: FPS, width: W, height: H, renderAt, ready: Promise.resolve(),
+  // Names are the library SFX set (sound-design-mix/scripts/synth_sfx.py): whoosh, pop, click, riser, sub-drop,
+  // chime, paper, tick, swell, thud. Level goes in gain_db (dB); "gain" is linear 0..1, never dB.
+  events: [
+    { t: 0.3, sfx: "swell", gain_db: -10 },
+    ...Array.from({ length: 10 }, (_, i) => ({ t: +(1.6 + i * 0.3 + 0.35).toFixed(2), sfx: "tick", gain_db: -14 + i * 0.6 })),
+    { t: 5.0, sfx: "riser", gain_db: -10 },
+    { t: 8.0, sfx: "whoosh", gain_db: -9 },
+    { t: 13.0, sfx: "thud", gain_db: -6 },
+  ],
+  texts: (t) => { renderAt(t); return textBoxes.slice(); },
+};
+if (!Q.has("capture")) {
+  const t0 = performance.now();
+  const loop = () => { renderAt(((performance.now() - t0) / 1000) % DURATION); requestAnimationFrame(loop); };
+  requestAnimationFrame(loop);
+} else renderAt(0);
+</script>
+</body>
+</html>
